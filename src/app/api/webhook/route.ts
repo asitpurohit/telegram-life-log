@@ -120,7 +120,14 @@ import {
 import { computeWastedDays, formatTimerMinutes, shiftDateString } from "@/lib/timeAudit";
 import { localDateLabel, localTimeString, localDateString, localDateShort, localWeekday, zonedDateTimeToUtc, todoDueLabel, parseSleepDuration } from "@/lib/time";
 import { TaskType, Task, WizardSession, Todo, ProjectTodo, ActiveTimer, UserSettings, FocusMood } from "@/lib/types";
-import { buildTodayScorecard, formatReminderTime, formatGoalDisplay, formatFocusBadge } from "@/lib/scorecard";
+import {
+  buildTodayScorecard,
+  buildAllTasksDetails,
+  formatReminderTime,
+  formatGoalDisplay,
+  formatFocusBadge,
+  formatProjectProgress,
+} from "@/lib/scorecard";
 import { sendDailySummaryEmail } from "@/lib/dailyEmailSummary";
 import { clearIdleAlertCard } from "@/lib/idleGuardian";
 
@@ -408,14 +415,6 @@ function parseSignedCountAmount(input: string): number | null {
   const parsed = parseCountGoalAndUnit(negative ? clean.slice(1).trim() : clean);
   if (!parsed || parsed.value === 0) return null;
   return negative ? -parsed.value : parsed.value;
-}
-
-function formatProjectProgress(totalMinutes: number, targetMinutes?: number | null): string {
-  if (!targetMinutes || targetMinutes <= 0) {
-    return formatTimerMinutes(totalMinutes);
-  }
-  const percent = Math.round((totalMinutes / targetMinutes) * 100);
-  return `${formatTimerMinutes(totalMinutes)} / ${formatTimerMinutes(targetMinutes)} (${percent}%)`;
 }
 
 async function getTimerProjectProgress(projectId?: string | null): Promise<string | null> {
@@ -2973,9 +2972,47 @@ export async function POST(req: NextRequest) {
         }
 
         const taskButtons = await buildTaskListButtons(tasks, false);
-        taskButtons.push([{ text: "📅 Today's Tasks Only", callback_data: "menu_tasks" }]);
+        taskButtons.push([
+          { text: "📄 Full Details", callback_data: "menu_taskdetails" },
+          { text: "📅 Today's Tasks", callback_data: "menu_tasks" },
+        ]);
         const tasksText = "📋 <b>All Tasks</b> <i>(all days)</i>:\nTap a task to log or start:";
         await respondUi(chatId, messageId, tasksText, taskButtons);
+        return NextResponse.json({ ok: true });
+      }
+
+      // --- Button: Show All Tasks With Full Details ---
+      if (callbackData === "menu_taskdetails") {
+        await clearWizardSession(chatId);
+        await setActiveTask(chatId, null);
+        const tasks = await getActiveTasks();
+        if (tasks.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            "📋 <b>No tasks created yet!</b>\nType /addtask to create your first routine."
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        const chunks = await buildAllTasksDetails(tasks);
+        const detailKeyboard: InlineKeyboard = [
+          [
+            { text: "📋 Task List", callback_data: "menu_alltasks" },
+            { text: "📅 Today's Tasks", callback_data: "menu_tasks" },
+          ],
+        ];
+        if (chunks.length === 1) {
+          await respondUi(chatId, messageId, chunks[0], detailKeyboard);
+        } else {
+          await removeInlineKeyboard(chatId, messageId);
+          for (let i = 0; i < chunks.length; i++) {
+            await sendTelegramMessage(
+              chatId,
+              chunks[i],
+              i === chunks.length - 1 ? detailKeyboard : undefined
+            );
+          }
+        }
         return NextResponse.json({ ok: true });
       }
 
@@ -5531,6 +5568,7 @@ export async function POST(req: NextRequest) {
           `<b>Available Commands:</b>\n` +
           `• <b>/tasks</b> — 📋 View today's scheduled tasks\n` +
           `• <b>/alltasks</b> — 📋 View all tasks across all days\n` +
+          `• <b>/taskdetails</b> — 📄 View all tasks with full details\n` +
           `• <b>/todo</b> — 📝 One-time to-dos with date & time\n` +
           `• <b>/doubt</b> — ❓ Log or view study & coding doubts\n` +
           `• <b>/log</b> — 📖 Write daily diary & mood reflection\n` +
@@ -5725,7 +5763,10 @@ export async function POST(req: NextRequest) {
         }
 
         const taskButtons = await buildTaskListButtons(tasks, false);
-        taskButtons.push([{ text: "📅 Today's Tasks Only", callback_data: "menu_tasks" }]);
+        taskButtons.push([
+          { text: "📄 Full Details", callback_data: "menu_taskdetails" },
+          { text: "📅 Today's Tasks", callback_data: "menu_tasks" },
+        ]);
         await sendUiMessage(
           chatId,
           "📋 <b>All Tasks</b> <i>(all days)</i>:\nTap a task to log or start:",
@@ -5733,6 +5774,35 @@ export async function POST(req: NextRequest) {
         );
         if (messageId) {
           await deleteTelegramMessage(chatId, messageId);
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // --- Command: /taskdetails (All Active Tasks with Full Details) ---
+      if (text === "/taskdetails") {
+        await setActiveTask(chatId, null);
+        const tasks = await getActiveTasks();
+        if (tasks.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            "📋 <b>No tasks created yet!</b>\nType /addtask to create your first routine."
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        const chunks = await buildAllTasksDetails(tasks);
+        const detailKeyboard: InlineKeyboard = [
+          [
+            { text: "📋 Task List", callback_data: "menu_alltasks" },
+            { text: "📅 Today's Tasks", callback_data: "menu_tasks" },
+          ],
+        ];
+        for (let i = 0; i < chunks.length; i++) {
+          await sendTelegramMessage(
+            chatId,
+            chunks[i],
+            i === chunks.length - 1 ? detailKeyboard : undefined
+          );
         }
         return NextResponse.json({ ok: true });
       }

@@ -12,9 +12,15 @@ import {
   getTodos,
   getDailyTodosForTask,
   getIdleSnoozeState,
+  getTaskSchedule,
+  formatScheduleDisplay,
+  getActiveProjectForTask,
+  getProjectTotalMinutes,
 } from "./supabase";
+import { Task } from "./types";
 import { formatTimerMinutes, computeWastedDays } from "./timeAudit";
 import {
+  APP_TIMEZONE,
   localDateLabel,
   localDateString,
   localTimeString,
@@ -184,4 +190,105 @@ export async function buildTodayScorecard(chatId: string | number): Promise<stri
   }
 
   return text;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatCreatedDate(iso?: string | null): string {
+  if (!iso) return "Unknown";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Unknown";
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIMEZONE,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(d);
+}
+
+export function formatProjectProgress(totalMinutes: number, targetMinutes?: number | null): string {
+  if (!targetMinutes || targetMinutes <= 0) {
+    return formatTimerMinutes(totalMinutes);
+  }
+  const percent = Math.round((totalMinutes / targetMinutes) * 100);
+  return `${formatTimerMinutes(totalMinutes)} / ${formatTimerMinutes(targetMinutes)} (${percent}%)`;
+}
+
+/**
+ * Build a full-detail overview of all active tasks (schedule, reminder, goal,
+ * created date, today's progress, and active project info), split into
+ * Telegram-safe HTML message chunks (< 4096 chars each).
+ */
+export async function buildAllTasksDetails(tasks: Task[]): Promise<string[]> {
+  const MAX_LEN = 3800;
+  const header = `📋 <b>All Tasks — Full Details</b> <i>(${tasks.length} active)</i>\n\n`;
+  const blocks: string[] = [];
+
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const flags: string[] = [t.type.charAt(0).toUpperCase() + t.type.slice(1)];
+    if (t.is_system) flags.push("System");
+    if (t.is_project_based) flags.push("Project-based");
+
+    let todayLine = "";
+    if (t.type === "tick") {
+      const isDone = await isTaskCompletedToday(t.id);
+      todayLine = `📊 Today: <b>${isDone ? "✅ Done" : "⏳ Pending"}</b>`;
+    } else if (t.type === "timer") {
+      const mins = await getTodayTaskTotal(t.name);
+      const target = t.target_value || 60;
+      const pct = Math.min(100, Math.round((mins / target) * 100));
+      todayLine = `📊 Today: <b>${formatTimerMinutes(mins)} / ${formatGoalDisplay(target, "minutes")}</b> (${pct}%)`;
+    } else {
+      const val = await getTodayTaskTotal(t.name);
+      const target = t.target_value || 5000;
+      const pct = Math.min(100, Math.round((val / target) * 100));
+      todayLine = `📊 Today: <b>${val.toLocaleString()} / ${formatGoalDisplay(target, t.unit)}</b> (${pct}%)`;
+    }
+
+    let projectLines = "";
+    if (t.is_project_based) {
+      const activeProject = await getActiveProjectForTask(t.id);
+      if (activeProject) {
+        const projMins = await getProjectTotalMinutes(activeProject.id);
+        const projProgress = formatProjectProgress(projMins, activeProject.target_minutes);
+        projectLines =
+          `\n📦 Active Project: <b>${escapeHtml(activeProject.name)}</b> (${projProgress})` +
+          (activeProject.description ? `\n📝 Scope: <i>${escapeHtml(activeProject.description)}</i>` : "");
+      } else {
+        projectLines = `\n📦 Active Project: <i>None</i>`;
+      }
+    }
+
+    blocks.push(
+      `<b>${i + 1}.</b> ${taskEmoji(t)} <b>${escapeHtml(t.name)}</b> <i>(${flags.join(" · ")})</i>\n` +
+        `🎯 Goal: <b>${escapeHtml(formatGoalDisplay(t.target_value, t.unit))}</b>\n` +
+        `📅 Schedule: <b>${escapeHtml(formatScheduleDisplay(getTaskSchedule(t)))}</b>\n` +
+        `⏰ Reminder: <b>${formatReminderTime(t.reminder_time)}</b>\n` +
+        `🗓️ Created: <b>${formatCreatedDate(t.created_at)}</b>\n` +
+        `${todayLine}` +
+        projectLines
+    );
+  }
+
+  const chunks: string[] = [];
+  let current = header;
+  for (const block of blocks) {
+    const sep = current === header ? "" : "\n\n";
+    if (current.length + sep.length + block.length > MAX_LEN && current.length > 0) {
+      chunks.push(current);
+      current = block;
+    } else {
+      current += sep + block;
+    }
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
 }
